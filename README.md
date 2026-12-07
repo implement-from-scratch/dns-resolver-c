@@ -1,89 +1,106 @@
-# [System Name]
+# DNS Resolver in C
 
-[Brief 1-sentence summary of what this system does.]
+`resolve`, an iterative DNS resolver built from scratch: it starts at the root servers and asks its way down the tree of zones, following referrals and glue, resolving glueless name servers, and chasing CNAMEs, over UDP with retries and over TCP when an answer is truncated. The message parser handles name compression and rejects malformed or hostile responses. It is an educational implementation, not meant for production use.
+
+```text
+$ ./resolve -v www.example.test        (against the test suite's fake servers)
+;; www.example.test A at 127.0.0.1: referral to test. (1 server)
+;; www.example.test A at 127.0.0.2: referral to example.test. (1 server)
+;; www.example.test A at 127.0.0.3: answer
+www.example.test.	300	A	192.0.2.10
+;; 3 queries, 0 over TCP
+```
 
 ## Architecture Overview
 
-[High-level description of the system components. Explain the main modules, their responsibilities, and how they interact with each other.]
+```text
++------------+     +---------------+     +----------------+     +---------+
+| main.c     | --> | resolver.c    | --> | transport.c    | --> | network |
+| options,   |     | referrals,    |     | UDP, retries,  |     +---------+
+| output     |     | CNAMEs, limits|     | TCP fallback   |
++------------+     +---------------+     +----------------+
+                           |
+                           v
+                   +---------------+
+                   | dns.c         |  build queries, parse responses
+                   +---------------+
+```
+
+- **`src/dns.c`**: the RFC 1035 message format: building queries, reading compressed names (backward pointers only, 255-byte limit), parsing A, AAAA, NS, CNAME, MX, TXT, and SOA records, printing them.
+- **`src/transport.c`**: one query to one server: UDP on a connected socket with timeouts and retries, responses matched by ID and question, TCP with length prefixes when the TC flag is set.
+- **`src/resolver.c`**: the iterative walk from the root hints: answers, aliases, referrals with glue, nested lookups for glueless servers, NXDOMAIN and NODATA, and limits that keep every loop finite; also a recursive mode.
+- **`src/main.c`**: the `resolve` command.
 
 ## Memory Layout
 
-[This is a mandatory section. Use a text-based diagram (ASCII) to show:
-- Pointer relationships
-- Data structure padding
-- Segment usage (stack, heap, etc.)
-- Memory alignment considerations
+A response is parsed into one `dns_msg_t`, allocated per lookup step. Names are decoded into fixed 256-byte buffers, and record data into a union:
 
-Example format:
+```text
+dns_msg_t (about 77 KB, heap)
++------------------------------+
+| id, flags                    |
+| qname[256], qtype, qclass    |
+| an[32]  ns[32]  ar[32]       | -- each a dns_rr_t:
+| ancount nscount arcount      |    +--------------------------------------+
++------------------------------+    | name[256]  type  class  ttl  rdlen   |
+                                    | data: a[4] | aaaa[16] | target[256]  |
+                                    |       | mx {pref, exchange[256]}     |
+                                    |       | soa {mname, rname, 5 x u32}  |
+                                    |       | txt {len, text[256]}         |
+                                    +--------------------------------------+
+
+wire format of a compressed name (reading never follows a pointer forward):
+  offset 12:  03 w w w 07 e x a m p l e 03 c o m 00
+  offset 33:  c0 0c                        -> "www.example.com"
+  offset 45:  03 w e b c0 10               -> "web" + "example.com"
 ```
-+------------------+
-| Stack Frame      |
-| - local vars     |
-| - return addr    |
-+------------------+
-| Heap             |
-| - malloc'd data  |
-+------------------+
-```
-]
+
+Records past 32 in a section are parsed (to validate them and find the next section) and dropped, so a hostile response cannot make the parser allocate without bound.
 
 ## How it Works
 
-[Step-by-step walkthrough of the primary logic flow. For example:
-- "From Socket Listen to Request Handle"
-- "From Input Parsing to Output Generation"
-- "From Memory Allocation to Deallocation"
-
-Break down the flow into clear, numbered steps that explain the educational core of the system.]
+1. **Start** with the root servers' addresses (or `-s` servers).
+2. **Ask** each server in turn: a query with a random ID over UDP; retry on timeout; TCP if truncated; ignore anything that does not match.
+3. **Answer**: records of the type asked for, perhaps after CNAMEs, end the lookup.
+4. **Alias** into another zone: start again from the root for the target (at most 8 times).
+5. **Referral**: NS records for a zone strictly below the current one that contains the name; use the glue addresses, or resolve the servers' names first (at most 4 levels deep).
+6. **NXDOMAIN** (exit 2) or **NODATA** (exit 0, no records) end the lookup.
 
 ## Building and Testing
 
-Requires a C11 compiler and `make` (CI runs on Ubuntu). `scripts/setup.sh`
-installs the other tools at the versions CI uses, or use the Dockerfile:
-`make docker-check`, or open the repository in a dev container.
+Linux. Requires a C11 compiler, `make`, and Python 3 for the integration test (which needs no network).
 
 ```bash
-make build                # ./app
-make test                 # unit tests: every tests/test_*.c is one program
-make test-one T=example   # one unit test
-make integration-test     # tests/integration.sh against the built program
-make check                # format-check, cppcheck, unit and integration tests
-make sanitize             # tests under AddressSanitizer and UBSan
-make valgrind             # tests and the program under valgrind
-make coverage             # build with --coverage and write .gcov files
-make docker-check         # check and sanitize inside the Dockerfile's image
+make build                     # ./resolve
+./resolve -v example.com       # real servers (needs Internet access)
+./resolve -t MX gmail.com
+make test                      # unit tests (the message format, hostile inputs)
+make integration-test          # resolve against a fake DNS hierarchy on 127.0.0.1-4
+make check                     # format-check, cppcheck, docs-check, unit and integration tests
+make sanitize                  # everything under ASan and UBSan
+make valgrind                  # everything under valgrind
+make docker-check              # check and sanitize inside the Dockerfile's image
 ```
 
-Run `make check` before every pull request. Formatting uses clang-format
-18.1.8 (`pipx install clang-format==18.1.8`), the version CI pins, with the
-rules in `.clang-format`.
+Formatting uses clang-format 18.1.8 (`pipx install clang-format==18.1.8`), the version CI pins.
 
-CI (`.github/workflows/ci.yml`) runs clang-format and cppcheck, builds and
-tests with gcc and clang, runs the tests under ASan and UBSan and under
-valgrind, and runs `make docker-check`. `security.yml` runs CodeQL.
-`rust-ci.yml` runs `cargo fmt`, `clippy`, and `cargo test` when the
-repository has a `Cargo.toml`.
+## Documentation
 
----
+The guide in [docs/](docs/README.md) explains the code chapter by chapter:
 
-<!--
-Template notes: delete this comment block in your repository.
+1. [How DNS Works](docs/01_how_dns_works.md)
+2. [The Message Format](docs/02_the_message_format.md)
+3. [Names and Compression](docs/03_names_and_compression.md)
+4. [Parsing Responses](docs/04_parsing_responses.md)
+5. [UDP and TCP](docs/05_udp_and_tcp.md)
+6. [Iterative Resolution](docs/06_iterative_resolution.md)
+7. [Trust and Spoofing](docs/07_trust_and_spoofing.md)
+8. [Testing](docs/08_testing.md)
 
-Starting a new guide from this template:
-1. Replace src/example.c, src/main.c, include/example.h, and
-   tests/test_example.c with your code. Set TARGET in the Makefile.
-2. Fill in every section above. "Memory Layout" is mandatory.
-3. Write chapters as docs/NN_snake_case_title.md and list them in
-   docs/README.md under "## Part N: ..." headings. The website reads that
-   file to build the guide's roadmap.
-4. For a Rust project, add Cargo.toml and delete ci.yml if there is no C.
-5. Add the repository name to website/config/repos.ts to publish it.
+## Limitations
 
-A guide is done when:
-- `make check`, `make sanitize`, and `make valgrind` pass in CI.
-- Tests fail when the code is wrong: they assert, they cover error paths,
-  and an end-to-end test runs the real program.
-- Every chapter points to the source file it explains, and the code shown
-  in a chapter matches the code in src/.
-- The README describes only commands and features that exist.
--->
+IPv4 servers only (AAAA records are fetched and printed). No cache, no EDNS(0), no DNSSEC validation. Seven record types are decoded; others are skipped.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
