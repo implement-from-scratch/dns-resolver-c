@@ -1,4 +1,4 @@
-# Chapter 07: Trust and Spoofing
+# Chapter 09: Trust and Spoofing
 
 A resolver believes what servers tell it, over a protocol with no authentication, mostly over UDP, where anyone can send a packet with a forged source address. Several of the checks in `resolve` exist because attackers have used their absence.
 
@@ -17,7 +17,7 @@ The transport (chapter 5) checks the last two, and the connected UDP socket chec
 
 ```c
 /* Query IDs come from the kernel's random number generator: an attacker who
- * could predict them could forge answers (chapter 7). */
+ * could predict them could forge answers (chapter 9). */
 static uint16_t random_id(void)
 {
     uint16_t id = 0;
@@ -45,7 +45,20 @@ A server for `test.` may legitimately tell you who serves `example.test.`. It ha
                 dns_name_equal(child, zone)) {
 ```
 
-A referral must be for a zone inside the zone the asked servers are responsible for, and the name must be inside it. Glue is only used for the name servers the referral names. And `resolve` keeps no cache, so nothing a server says outlives the lookup it answered: there is nothing to poison. A caching resolver must also discard any additional records outside the responding server's zone before storing them.
+A referral must be for a zone inside the zone the asked servers are responsible for, and the name must be inside it. Glue is used only for the name servers the referral names, and only if its name is inside the referring server's zone.
+
+With a cache, the rule matters far more, because a record that is believed is also remembered, and served to every later lookup for its TTL. A forged record that wins once poisons the cache for hours. So `cache_section` stores a record only if its name is inside the zone of the server that sent it:
+
+```c
+        if (done[i] || (only_type && rrs[i].type != only_type) || rrs[i].type == DNS_OPT ||
+            !dns_name_in_zone(rrs[i].name, zone)) {
+            continue;
+        }
+```
+
+The server for `example.test.` can fill the cache with records for `example.test.` and its subdomains, and nothing else. It could still lie about its own zone, but that it controls anyway.
+
+Ranks are the second guard ([Caching](./08_caching.md)): glue, which a parent zone sends about its child's servers, ranks below the child's own authoritative answer, so a referral cannot overwrite an answer that is still valid.
 
 ## Hostile messages
 

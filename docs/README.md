@@ -1,6 +1,6 @@
 # dns-resolver-c Documentation
 
-This guide builds `resolve`, an iterative DNS resolver: it builds queries, parses responses (compression included, safely), talks UDP and TCP, and walks from the root servers down through referrals, glue, and aliases. Read the chapters in order; each one explains one part of the code and names the file it lives in.
+This guide builds `resolve`, an iterative DNS resolver: it builds queries, parses responses (compression included, safely), talks UDP and TCP with EDNS(0), walks from the root servers down through referrals, glue, and aliases, and caches what it learns. Read the chapters in order; each one explains one part of the code and names the file it lives in.
 
 ## Part 1: The Protocol
 
@@ -12,9 +12,11 @@ This guide builds `resolve`, an iterative DNS resolver: it builds queries, parse
 ## Part 2: Resolving
 
 5. [UDP and TCP](./05_udp_and_tcp.md): retries, matching responses to queries, and truncation (`src/transport.c`).
-6. [Iterative Resolution](./06_iterative_resolution.md): referrals, glue, glueless servers, CNAMEs, and negative answers (`src/resolver.c`).
-7. [Trust and Spoofing](./07_trust_and_spoofing.md): random IDs, the Kaminsky attack, bailiwick, and DNSSEC (`src/resolver.c`).
+6. [EDNS(0)](./06_edns.md): the OPT record, larger UDP answers, extended response codes, and old servers (`src/dns.c`, `src/resolver.c`).
+7. [Iterative Resolution](./07_iterative_resolution.md): referrals, glue, glueless servers, CNAMEs, and negative answers (`src/resolver.c`).
+8. [Caching](./08_caching.md): RRsets, TTLs, negative caching, starting at the closest known zone, and ranks (`src/cache.c`, `src/resolver.c`).
+9. [Trust and Spoofing](./09_trust_and_spoofing.md): random IDs, the Kaminsky attack, bailiwick, and DNSSEC (`src/resolver.c`).
 
 ## Part 3: Proving It Works
 
-8. [Testing](./08_testing.md): a fake DNS hierarchy on loopback addresses, and attacks on the parser (`tests/`).
+10. [Testing](./10_testing.md): a fake DNS hierarchy on loopback addresses, and attacks on the parser (`tests/`).

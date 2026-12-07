@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_STEPS 40 /* queries for one name, all referrals and CNAMEs included */
@@ -23,9 +24,18 @@ static const char *const ROOT_HINTS[] = {
     "202.12.27.33",  /* m.root-servers.net */
 };
 
+static long monotonic_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec;
+}
+
 void resolver_init(resolver_t *r)
 {
     memset(r, 0, sizeof(*r));
+    r->edns_size = DNS_EDNS_SIZE;
+    r->now = monotonic_seconds;
     for (size_t i = 0; i < sizeof(ROOT_HINTS) / sizeof(ROOT_HINTS[0]); i++) {
         r->roots[r->nroots++] = ROOT_HINTS[i];
     }
@@ -35,7 +45,7 @@ void resolver_init(resolver_t *r)
 }
 
 /* Query IDs come from the kernel's random number generator: an attacker who
- * could predict them could forge answers (chapter 7). */
+ * could predict them could forge answers (chapter 9). */
 static uint16_t random_id(void)
 {
     uint16_t id = 0;
@@ -78,6 +88,65 @@ static void add_result(result_t *res, const dns_rr_t *rr)
     }
 }
 
+static bool rejects_edns(const resolver_t *r, const char *server)
+{
+    for (int i = 0; i < r->no_edns_count; i++) {
+        if (strcmp(r->no_edns[i], server) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Sends one query to one server, with EDNS unless the server is known not
+ * to understand it. Returns 0 with the parsed message, or -1. */
+static int
+ask_one(resolver_t *r, const char *server, const char *name, uint16_t type, bool rd, dns_msg_t *msg)
+{
+    uint8_t query[512];
+    static uint8_t resp[65535];
+    for (;;) {
+        uint16_t edns = rejects_edns(r, server) ? 0 : r->edns_size;
+        size_t qlen = dns_build_query(query, sizeof(query), random_id(), name, type, rd, edns);
+        if (qlen == 0) {
+            return -1;
+        }
+        r->queries++;
+        size_t udp_max = edns ? edns : DNS_MAX_UDP;
+        int n = dns_exchange(&r->net, server, query, qlen, udp_max, resp, sizeof(resp));
+        if (n < 0) {
+            if (r->trace) {
+                fprintf(r->trace, ";; no answer from %s\n", server);
+            }
+            return -1;
+        }
+        char err[128];
+        if (dns_parse(resp, (size_t)n, msg, err, sizeof(err)) != 0) {
+            if (r->trace) {
+                fprintf(r->trace, ";; bad response from %s: %s\n", server, err);
+            }
+            return -1;
+        }
+        /* A server that predates EDNS may answer an OPT record with
+         * FORMERR or NOTIMP; one that knows only another version, with
+         * BADVERS. Remember it and ask again without. */
+        if (edns &&
+            (msg->rcode == DNS_FORMERR || msg->rcode == DNS_NOTIMP || msg->rcode == DNS_BADVERS)) {
+            if (r->trace) {
+                fprintf(r->trace,
+                        ";; %s from %s with EDNS; retrying without\n",
+                        dns_rcode_name(msg->rcode),
+                        server);
+            }
+            if (r->no_edns_count < MAX_ROOTS) {
+                snprintf(r->no_edns[r->no_edns_count++], sizeof(r->no_edns[0]), "%s", server);
+                continue;
+            }
+        }
+        return 0;
+    }
+}
+
 /* Asks each server in turn until one answers. Returns 0 with the parsed
  * message, or -1. */
 static int ask(resolver_t *r,
@@ -88,29 +157,11 @@ static int ask(resolver_t *r,
                dns_msg_t *msg,
                char *server_used)
 {
-    uint8_t query[512];
-    static uint8_t resp[65535];
     for (int i = 0; i < servers->count; i++) {
-        size_t qlen = dns_build_query(query, sizeof(query), random_id(), name, type, rd);
-        if (qlen == 0) {
-            return -1;
-        }
-        r->queries++;
-        int n = dns_exchange(&r->net, servers->addrs[i], query, qlen, resp, sizeof(resp));
-        if (n < 0) {
-            if (r->trace) {
-                fprintf(r->trace, ";; no answer from %s\n", servers->addrs[i]);
-            }
+        if (ask_one(r, servers->addrs[i], name, type, rd, msg) != 0) {
             continue;
         }
-        char err[128];
-        if (dns_parse(resp, (size_t)n, msg, err, sizeof(err)) != 0) {
-            if (r->trace) {
-                fprintf(r->trace, ";; bad response from %s: %s\n", servers->addrs[i], err);
-            }
-            continue;
-        }
-        int rcode = msg->flags & 0xf;
+        int rcode = msg->rcode;
         if (rcode != DNS_NOERROR && rcode != DNS_NXDOMAIN) {
             if (r->trace) {
                 fprintf(r->trace, ";; %s from %s\n", dns_rcode_name(rcode), servers->addrs[i]);
@@ -123,20 +174,182 @@ static int ask(resolver_t *r,
     return -1;
 }
 
+/* ---- the cache ------------------------------------------------------------ */
+
+/*
+ * Stores the records of one section, an RRset at a time, but only those
+ * whose names are inside zone: a server may speak only for its own zone
+ * ("bailiwick"). Without this check, the server for example.test could
+ * slip a record for www.bank.test into a response and have it cached
+ * (cache poisoning, chapter 9).
+ */
+static void cache_section(resolver_t *r,
+                          const dns_rr_t *rrs,
+                          int count,
+                          const char *zone,
+                          uint16_t only_type,
+                          cache_rank_t rank)
+{
+    if (r->cache == NULL) {
+        return;
+    }
+    bool done[DNS_MAX_RRS] = {false};
+    dns_rr_t *set = malloc(sizeof(*set) * DNS_MAX_RRS);
+    if (set == NULL) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        if (done[i] || (only_type && rrs[i].type != only_type) || rrs[i].type == DNS_OPT ||
+            !dns_name_in_zone(rrs[i].name, zone)) {
+            continue;
+        }
+        int n = 0;
+        for (int j = i; j < count; j++) {
+            if (!done[j] && rrs[j].type == rrs[i].type &&
+                dns_name_equal(rrs[j].name, rrs[i].name)) {
+                set[n++] = rrs[j];
+                done[j] = true;
+            }
+        }
+        cache_put_rrset(r->cache, set, n, rank, r->now());
+    }
+    free(set);
+}
+
+/* RFC 2308: a negative answer may be cached for the smaller of the SOA
+ * record's own TTL and its MINIMUM field. */
+static void cache_negative(resolver_t *r, const dns_msg_t *msg, const char *name, uint16_t type)
+{
+    if (r->cache == NULL) {
+        return;
+    }
+    for (int i = 0; i < msg->nscount; i++) {
+        if (msg->ns[i].type == DNS_SOA) {
+            uint32_t ttl = msg->ns[i].ttl;
+            if (msg->ns[i].data.soa.minimum < ttl) {
+                ttl = msg->ns[i].data.soa.minimum;
+            }
+            cache_put_negative(r->cache, name, type, ttl, r->now());
+            return;
+        }
+    }
+    /* No SOA: the answer may not be cached at all. */
+}
+
+/* The addresses of the cached name servers of the closest zone above name
+ * (name itself, then its parent, and so on), if any. */
+static bool cached_servers(resolver_t *r, const char *name, servers_t *out, char *zone)
+{
+    if (r->cache == NULL) {
+        return false;
+    }
+    long now = r->now();
+    const char *p = name;
+    while (*p) {
+        const cache_entry_t *ns = cache_get(r->cache, p, DNS_NS, now);
+        out->count = 0;
+        for (int i = 0; ns && ns->kind == CACHE_RRSET && i < ns->count; i++) {
+            const cache_entry_t *a = cache_get(r->cache, ns->rrs[i].data.target, DNS_A, now);
+            for (int k = 0; a && a->kind == CACHE_RRSET && k < a->count; k++) {
+                char addr[16];
+                format_a(&a->rrs[k], addr, sizeof(addr));
+                add_server(out, addr);
+            }
+        }
+        if (out->count > 0) {
+            snprintf(zone, DNS_MAX_NAME + 1, "%s", p);
+            return true;
+        }
+        const char *dot = strchr(p, '.');
+        if (dot == NULL) {
+            break;
+        }
+        p = dot + 1;
+    }
+    return false;
+}
+
+/* Where to start for name: the closest cached zone, else the root. */
+static void start_servers(resolver_t *r, const char *name, uint16_t type, servers_t *s, char *zone)
+{
+    if (cached_servers(r, name, s, zone)) {
+        if (r->trace) {
+            fprintf(r->trace,
+                    ";; %s %s: starting at %s. from the cache (%d server%s)\n",
+                    name,
+                    dns_type_name(type),
+                    zone,
+                    s->count,
+                    s->count == 1 ? "" : "s");
+        }
+        return;
+    }
+    s->count = 0;
+    for (int i = 0; i < r->nroots; i++) {
+        add_server(s, r->roots[i]);
+    }
+    zone[0] = '\0';
+}
+
+/* Answers name/type from the cache if it can: 1 if the lookup is over
+ * (answer, NODATA, or NXDOMAIN), 2 if it found an alias and current now
+ * holds its target, 0 if the cache knows nothing. */
+static int from_cache(resolver_t *r, char *current, uint16_t type, result_t *res)
+{
+    if (r->cache == NULL) {
+        return 0;
+    }
+    long now = r->now();
+    const cache_entry_t *e = cache_get(r->cache, current, 0, now);
+    if (e) {
+        if (r->trace) {
+            fprintf(r->trace, ";; %s: NXDOMAIN from the cache\n", current);
+        }
+        res->rcode = DNS_NXDOMAIN;
+        return 1;
+    }
+    e = cache_get(r->cache, current, type, now);
+    if (e) {
+        if (r->trace) {
+            fprintf(r->trace,
+                    ";; %s %s: %s from the cache\n",
+                    current,
+                    dns_type_name(type),
+                    e->kind == CACHE_NODATA ? "no records" : "answer");
+        }
+        res->count += cache_copy(e, res->records + res->count, MAX_RESULT - res->count, now);
+        res->rcode = DNS_NOERROR;
+        return 1;
+    }
+    e = type == DNS_CNAME ? NULL : cache_get(r->cache, current, DNS_CNAME, now);
+    if (e && e->kind == CACHE_RRSET && e->count > 0 && res->count < MAX_RESULT) {
+        if (r->trace) {
+            fprintf(r->trace, ";; %s: alias from the cache\n", current);
+        }
+        res->count += cache_copy(e, res->records + res->count, 1, now);
+        snprintf(current, DNS_MAX_NAME + 1, "%s", e->rrs[0].data.target);
+        return 2;
+    }
+    return 0;
+}
+
 static int iterate(resolver_t *r, const char *name, uint16_t type, result_t *res, int depth);
 
 /* The addresses of a referral's name servers: glue records from the
  * additional section if the parent sent them, otherwise looked up from
  * scratch. */
-static void referral_servers(resolver_t *r, const dns_msg_t *msg, servers_t *next, int depth)
+static void
+referral_servers(resolver_t *r, const dns_msg_t *msg, const char *zone, servers_t *next, int depth)
 {
     next->count = 0;
     for (int i = 0; i < msg->nscount; i++) {
         if (msg->ns[i].type != DNS_NS) {
             continue;
         }
+        /* Glue counts only if it is inside the zone of the server that sent
+         * it; any other address could be an attempt to redirect us. */
         for (int j = 0; j < msg->arcount; j++) {
-            if (msg->ar[j].type == DNS_A &&
+            if (msg->ar[j].type == DNS_A && dns_name_in_zone(msg->ar[j].name, zone) &&
                 dns_name_equal(msg->ar[j].name, msg->ns[i].data.target)) {
                 char addr[16];
                 format_a(&msg->ar[j], addr, sizeof(addr));
@@ -178,13 +391,24 @@ static void referral_servers(resolver_t *r, const dns_msg_t *msg, servers_t *nex
 static int iterate(resolver_t *r, const char *name, uint16_t type, result_t *res, int depth)
 {
     servers_t servers = {.count = 0};
-    for (int i = 0; i < r->nroots; i++) {
-        add_server(&servers, r->roots[i]);
-    }
     char current[DNS_MAX_NAME + 1];
     snprintf(current, sizeof(current), "%s", name);
-    char zone[DNS_MAX_NAME + 1] = ""; /* the zone the servers are for: the root */
+    char zone[DNS_MAX_NAME + 1] = ""; /* the zone the servers are for */
     int cnames = 0;
+    /* The cache may already know the answer, or an alias, or a zone closer
+     * to the name than the root. */
+    int cached;
+    while ((cached = from_cache(r, current, type, res)) == 2) {
+        if (++cnames > MAX_CNAMES) {
+            snprintf(
+                res->error, sizeof(res->error), "more than %d aliases (a CNAME loop?)", MAX_CNAMES);
+            return -1;
+        }
+    }
+    if (cached == 1) {
+        return 0;
+    }
+    start_servers(r, current, type, &servers, zone);
     dns_msg_t *msg = malloc(sizeof(*msg));
     if (msg == NULL) {
         snprintf(res->error, sizeof(res->error), "out of memory");
@@ -197,8 +421,9 @@ static int iterate(resolver_t *r, const char *name, uint16_t type, result_t *res
             snprintf(res->error, sizeof(res->error), "no server for zone '%s.' answered", zone);
             break;
         }
-        int rcode = msg->flags & 0xf;
+        int rcode = msg->rcode;
         if (rcode == DNS_NXDOMAIN) {
+            cache_negative(r, msg, current, 0);
             if (r->trace) {
                 fprintf(
                     r->trace, ";; %s %s at %s: NXDOMAIN\n", current, dns_type_name(type), server);
@@ -209,6 +434,7 @@ static int iterate(resolver_t *r, const char *name, uint16_t type, result_t *res
         }
 
         /* An answer: records of the type asked for, perhaps after CNAMEs. */
+        cache_section(r, msg->an, msg->ancount, zone, 0, RANK_ANSWER);
         const char *cname = NULL;
         bool answered = false;
         for (int i = 0; i < msg->ancount; i++) {
@@ -243,11 +469,24 @@ static int iterate(resolver_t *r, const char *name, uint16_t type, result_t *res
                          MAX_CNAMES);
                 break;
             }
-            servers.count = 0;
-            for (int i = 0; i < r->nroots; i++) {
-                add_server(&servers, r->roots[i]);
+            int hit;
+            while ((hit = from_cache(r, current, type, res)) == 2) {
+                if (++cnames > MAX_CNAMES) {
+                    break;
+                }
             }
-            zone[0] = '\0';
+            if (hit == 1) {
+                status = 0;
+                break;
+            }
+            if (cnames > MAX_CNAMES) {
+                snprintf(res->error,
+                         sizeof(res->error),
+                         "more than %d aliases (a CNAME loop?)",
+                         MAX_CNAMES);
+                break;
+            }
+            start_servers(r, current, type, &servers, zone);
             continue;
         }
 
@@ -269,9 +508,13 @@ static int iterate(resolver_t *r, const char *name, uint16_t type, result_t *res
                     res->error, sizeof(res->error), "bad referral from %s to '%s.'", server, child);
                 break;
             }
-            snprintf(zone, sizeof(zone), "%s", child);
+            /* Cache the delegation (the child's NS records) and the glue
+             * that lies inside the zone of the server that sent it. */
+            cache_section(r, msg->ns, msg->nscount, zone, DNS_NS, RANK_AUTHORITY);
+            cache_section(r, msg->ar, msg->arcount, zone, DNS_A, RANK_GLUE);
             servers_t next;
-            referral_servers(r, msg, &next, depth);
+            referral_servers(r, msg, zone, &next, depth);
+            snprintf(zone, sizeof(zone), "%s", child);
             if (r->trace) {
                 fprintf(r->trace,
                         ";; %s %s at %s: referral to %s. (%d server%s)\n",
@@ -295,6 +538,7 @@ static int iterate(resolver_t *r, const char *name, uint16_t type, result_t *res
 
         /* Authoritative, no error, no records: the name exists but has no
          * records of this type ("NODATA"). */
+        cache_negative(r, msg, current, type);
         if (r->trace) {
             fprintf(r->trace,
                     ";; %s %s at %s: no records of this type\n",
@@ -329,7 +573,7 @@ int resolve(resolver_t *r, const char *name, uint16_t type, result_t *result)
         free(msg);
         return -1;
     }
-    result->rcode = msg->flags & 0xf;
+    result->rcode = msg->rcode;
     for (int i = 0; i < msg->ancount; i++) {
         add_result(result, &msg->an[i]);
     }

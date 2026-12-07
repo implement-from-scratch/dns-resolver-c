@@ -7,7 +7,10 @@ loopback on Linux), on one port, over UDP and TCP:
   127.0.0.2  test.: delegates example.test. (glue 127.0.0.3) and noglue.test.
              (name server ns.other.test, no glue); answers for other.test.
   127.0.0.3  example.test.: the interesting records
-  127.0.0.4  noglue.test.
+  127.0.0.4  noglue.test., an old server that answers EDNS queries with FORMERR
+
+The others understand EDNS(0): they answer an OPT record with one of their
+own and send UDP responses up to the size it advertises (at most 1232).
 
 Usage: python3 tests/integration.py ./resolve [wrapper...]
 """
@@ -69,14 +72,18 @@ CNAMES = {
     "loop1.example.test": "loop2.example.test",
     "loop2.example.test": "loop1.example.test",
 }
-EXISTING = {"www.example.test", "multi.example.test", "mail.example.test", "example.test",
+EXISTING = {"medium.example.test", "www.example.test", "multi.example.test", "mail.example.test", "example.test",
             "big.example.test", "flaky.example.test", "www.noglue.test", "ns.other.test"}
 
 flaky_seen = set()
 
 
-def answer(server, qname, qtype, query_id, question, transport):
-    """Returns the response bytes this fake server sends."""
+def answer(server, qname, qtype, query_id, question, transport, edns=None):
+    """Returns the response bytes this fake server sends. edns is the UDP
+    size from the query's OPT record, or None."""
+    if edns is not None and server == "127.0.0.4":
+        # Too old to know EDNS: a format error, with no OPT of its own.
+        return struct.pack("!HHHHHH", query_id, 0x8000 | 1, 1, 0, 0, 0) + question
     name = qname.lower().strip(".")
     flags = 0x8000  # QR
     an, ns, ar = [], [], []
@@ -126,6 +133,11 @@ def answer(server, qname, qtype, query_id, question, transport):
             an.append(rr(name, CNAME, enc_name(target)))
             if target.endswith(zone) and (target, qtype) in ZONE_DATA:
                 an += [rr(target, t, d) for t, d in ZONE_DATA[(target, qtype)]]
+        elif name == "medium.example.test" and qtype == TXT:
+            # About 1000 bytes: over 512, under 1232.
+            for i in range(12):
+                text = f"record {i:02d} " + "y" * 40
+                an.append(rr(name, TXT, bytes([len(text)]) + text.encode()))
         elif name == "big.example.test" and qtype == TXT:
             for i in range(30):
                 text = f"record {i:02d} " + "x" * 50
@@ -138,11 +150,16 @@ def answer(server, qname, qtype, query_id, question, transport):
             rcode = 3
             ns.append(rr(zone, SOA, soa(zone)))
     flags |= rcode
-    body = question + b"".join(an) + b"".join(ns) + b"".join(ar)
-    msg = struct.pack("!HHHHHH", query_id, flags, 1, len(an), len(ns), len(ar)) + body
-    if transport == "udp" and len(msg) > 512:
+    opt = []
+    if edns is not None:
+        opt = [b"\x00" + struct.pack("!HHIH", 41, 1232, 0, 0)]  # our own OPT
+    body = question + b"".join(an) + b"".join(ns) + b"".join(ar + opt)
+    msg = struct.pack("!HHHHHH", query_id, flags, 1, len(an), len(ns), len(ar) + len(opt)) + body
+    limit = 512 if edns is None else min(max(edns, 512), 1232)
+    if transport == "udp" and len(msg) > limit:
         # Too big for UDP: send the header and question with TC set.
-        return struct.pack("!HHHHHH", query_id, flags | 0x0200, 1, 0, 0, 0) + question
+        trunc = struct.pack("!HHHHHH", query_id, flags | 0x0200, 1, 0, 0, len(opt))
+        return trunc + question + b"".join(opt)
     return msg
 
 
@@ -155,15 +172,23 @@ def parse_question(data):
         pos += 1 + n
     pos += 1
     qtype, = struct.unpack("!H", data[pos:pos + 2])
-    return query_id, ".".join(labels), qtype, data[12:pos + 4]
+    question = data[12:pos + 4]
+    # An OPT record right after the question: root name, type 41, and the
+    # UDP size in the class field.
+    edns = None
+    arcount, = struct.unpack("!H", data[10:12])
+    opt = data[pos + 4:]
+    if arcount == 1 and len(opt) >= 11 and opt[0] == 0 and struct.unpack("!H", opt[1:3])[0] == 41:
+        edns, = struct.unpack("!H", opt[3:5])
+    return query_id, ".".join(labels), qtype, question, edns
 
 
 def udp_server(sock, server):
     while True:
         data, peer = sock.recvfrom(4096)
         try:
-            qid, qname, qtype, question = parse_question(data)
-            resp = answer(server, qname, qtype, qid, question, "udp")
+            qid, qname, qtype, question, edns = parse_question(data)
+            resp = answer(server, qname, qtype, qid, question, "udp", edns)
             if resp:
                 sock.sendto(resp, peer)
         except Exception as e:  # keep serving
@@ -177,8 +202,8 @@ def tcp_server(sock, server):
             try:
                 n, = struct.unpack("!H", conn.recv(2, socket.MSG_WAITALL))
                 data = conn.recv(n, socket.MSG_WAITALL)
-                qid, qname, qtype, question = parse_question(data)
-                resp = answer(server, qname, qtype, qid, question, "tcp")
+                qid, qname, qtype, question, edns = parse_question(data)
+                resp = answer(server, qname, qtype, qid, question, "tcp", edns)
                 conn.sendall(struct.pack("!H", len(resp)) + resp)
             except Exception as e:
                 print(f"fake server {server} (tcp): {e}", file=sys.stderr)
@@ -284,14 +309,63 @@ check("recursive mode asks one server (a root here, so no answer records)",
 rc, out, err = resolve("a..b")
 check("an invalid name is an error", rc == 1, out + err)
 
+# EDNS(0)
+
+rc, out, err = resolve("-t", "TXT", "-v", "medium.example.test")
+check("with EDNS a 1000-byte answer comes over UDP",
+      rc == 0 and out.count("TXT\t\"record") == 12 and ";; 3 queries, 0 over TCP" in out, out[-300:] + err)
+
+rc, out, err = resolve("-t", "TXT", "-v", "-b", "0", "medium.example.test")
+check("without EDNS the same answer needs TCP",
+      rc == 0 and out.count("TXT\t\"record") == 12 and "1 over TCP" in out, out[-300:] + err)
+
+rc, out, err = resolve("-v", "www.noglue.test")
+check("a server that rejects EDNS is asked again without it",
+      rc == 0 and ";; FORMERR from 127.0.0.4 with EDNS; retrying without" in out and
+      "A\t192.0.2.20" in out, out + err)
+
+# The cache, within one run.
+
+rc, out, err = resolve("-v", "www.example.test", "mail.example.test")
+check("a cached delegation skips the root and test.",
+      rc == 0 and "mail.example.test A: starting at example.test. from the cache (1 server)" in out and
+      out.rstrip().endswith(";; 1 query, 0 over TCP") and "A\t192.0.2.25" in out, out + err)
+
+rc, out, err = resolve("-v", "www.example.test", "www.example.test")
+check("a cached answer needs no query",
+      rc == 0 and "www.example.test A: answer from the cache" in out and
+      out.rstrip().endswith(";; 0 queries, 0 over TCP") and out.count("A\t192.0.2.10") == 2,
+      out + err)
+
+rc, out, err = resolve("-v", "nothing.example.test", "nothing.example.test")
+check("a cached NXDOMAIN needs no query",
+      rc == 2 and "nothing.example.test: NXDOMAIN from the cache" in out and
+      out.rstrip().endswith(";; 0 queries, 0 over TCP"), out + err)
+
+rc, out, err = resolve("-v", "-t", "MX", "www.example.test", "www.example.test")
+check("a cached NODATA needs no query",
+      rc == 0 and "www.example.test MX: no records from the cache" in out and
+      out.rstrip().endswith(";; 0 queries, 0 over TCP"), out + err)
+
+rc, out, err = resolve("-v", "alias.example.test", "alias.example.test")
+second = out.split(";; 3 queries")[-1]
+check("a cached alias and its target need no query",
+      rc == 0 and "alias.example.test: alias from the cache" in second and
+      "CNAME\twww.example.test." in second and "A\t192.0.2.10" in second and
+      out.rstrip().endswith(";; 0 queries, 0 over TCP"), out + err)
+
+rc, out, err = resolve("-v", "-n", "www.example.test", "www.example.test")
+check("-n turns the cache off", out.count(";; 3 queries, 0 over TCP") == 2, out + err)
+
 p = subprocess.run(WRAPPER + [APP, "-t", "BOGUS", "x"], capture_output=True, text=True)
 check("an unknown type is a usage error", p.returncode == 64, p.stderr)
 
 # Two full traces, printed for the record (the guide quotes them).
-for name in ("www.example.test", "www.noglue.test"):
-    _, out, _ = resolve("-v", name)
-    print(f"---- resolve -v {name} ----")
-    print(out, end="")
+for args in (["www.example.test"], ["www.noglue.test"], ["www.example.test", "mail.example.test"],
+             ["-t", "TXT", "medium.example.test"], ["-b", "0", "-t", "TXT", "medium.example.test"]):
+    _, out, _ = resolve("-v", *args)
+    print(f"---- resolve -v {' '.join(args)} ----")
+    print(out[:2000], end="")
 print("---- end of samples ----")
 
 if failures:

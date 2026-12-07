@@ -43,12 +43,20 @@ static int wait_fd(int fd, short events, long deadline)
  * spoofed answers, and why the ID should be unpredictable. */
 static int matches(const uint8_t *query, size_t qlen, const uint8_t *resp, size_t rlen)
 {
-    if (rlen < qlen || resp[0] != query[0] || resp[1] != query[1] || !(resp[2] & 0x80)) {
+    /* The question ends after the name's final zero byte, type, and class.
+     * (An OPT record may follow it in the query, but not in the response.) */
+    size_t qend = 12;
+    while (qend < qlen && query[qend] != 0) {
+        qend += 1 + query[qend];
+    }
+    qend += 5;
+    if (qend > qlen || rlen < qend || resp[0] != query[0] || resp[1] != query[1] ||
+        !(resp[2] & 0x80)) {
         return 0;
     }
     /* Same question section: the bytes after the 12-byte header. Servers
      * echo it back unchanged, although they may change the letter case. */
-    for (size_t i = 12; i < qlen; i++) {
+    for (size_t i = 12; i < qend; i++) {
         unsigned char a = query[i];
         unsigned char b = resp[i];
         if (a != b && !((a | 0x20) == (b | 0x20) && (a | 0x20) >= 'a' && (a | 0x20) <= 'z')) {
@@ -159,6 +167,7 @@ int dns_exchange(transport_t *t,
                  const char *server,
                  const uint8_t *query,
                  size_t qlen,
+                 size_t udp_max,
                  uint8_t *resp,
                  size_t cap)
 {
@@ -169,7 +178,7 @@ int dns_exchange(transport_t *t,
     if (inet_pton(AF_INET, server, &addr.sin_addr) != 1) {
         return -1;
     }
-    int n = udp_exchange(t, &addr, query, qlen, resp, cap < DNS_MAX_UDP ? cap : DNS_MAX_UDP);
+    int n = udp_exchange(t, &addr, query, qlen, resp, cap < udp_max ? cap : udp_max);
     if (n >= 4 && (resp[2] << 8 | resp[3]) & DNS_TC) {
         /* The answer did not fit in a UDP datagram: ask again over TCP. */
         return tcp_exchange(t, &addr, query, qlen, resp, cap);

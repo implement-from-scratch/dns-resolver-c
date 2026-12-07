@@ -37,7 +37,7 @@ Queries and responses use the same binary format, defined in RFC 1035 in 1987 an
 #define DNS_RA 0x0080 /* recursion available */
 ```
 
-- **ID**: chosen by the client and copied into the response, so the client can match them up (and, chapter 7, so an attacker cannot easily forge a response).
+- **ID**: chosen by the client and copied into the response, so the client can match them up (and, chapter 9, so an attacker cannot easily forge a response).
 - **QR**: 0 in a query, 1 in a response.
 - **AA**: the responding server is authoritative for the name: this is the final word, not a referral.
 - **TC**: the response did not fit and was cut short; ask again over TCP (chapter 5).
@@ -63,7 +63,8 @@ size_t dns_build_query(uint8_t *buf,
                        uint16_t id,
                        const char *name,
                        uint16_t type,
-                       bool recursion_desired)
+                       bool recursion_desired,
+                       uint16_t edns_size)
 {
     if (cap < 12) {
         return 0;
@@ -78,11 +79,15 @@ size_t dns_build_query(uint8_t *buf,
     }
     put16(buf + 12 + n, type);
     put16(buf + 12 + n + 2, DNS_CLASS_IN);
-    return 12 + n + 4;
+    size_t len = 12 + n + 4;
+    if (edns_size == 0) {
+        return len;
+    }
+    ...
 }
 ```
 
-The question is the name (chapter 3), the record **type** wanted, and the **class**, which is always `IN` (Internet) in practice. The unit test pins the exact bytes for `www.example.com`:
+The question is the name (chapter 3), the record **type** wanted, and the **class**, which is always `IN` (Internet) in practice. With `edns_size` set, an OPT record follows the question ([EDNS(0)](./06_edns.md)); `resolve` sends one by default. The unit test pins the exact bytes for `www.example.com`:
 
 ```text
 be ef 01 00 00 01 00 00 00 00 00 00   header: id 0xbeef, RD, one question
