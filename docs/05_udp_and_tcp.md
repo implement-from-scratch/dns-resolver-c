@@ -9,6 +9,7 @@ int dns_exchange(transport_t *t,
                  const char *server,
                  const uint8_t *query,
                  size_t qlen,
+                 size_t udp_max,
                  uint8_t *resp,
                  size_t cap)
 {
@@ -19,7 +20,7 @@ int dns_exchange(transport_t *t,
     if (inet_pton(AF_INET, server, &addr.sin_addr) != 1) {
         return -1;
     }
-    int n = udp_exchange(t, &addr, query, qlen, resp, cap < DNS_MAX_UDP ? cap : DNS_MAX_UDP);
+    int n = udp_exchange(t, &addr, query, qlen, resp, cap < udp_max ? cap : udp_max);
     if (n >= 4 && (resp[2] << 8 | resp[3]) & DNS_TC) {
         /* The answer did not fit in a UDP datagram: ask again over TCP. */
         return tcp_exchange(t, &addr, query, qlen, resp, cap);
@@ -43,12 +44,20 @@ A datagram arriving on the socket is not necessarily the answer to the query jus
 ```c
 static int matches(const uint8_t *query, size_t qlen, const uint8_t *resp, size_t rlen)
 {
-    if (rlen < qlen || resp[0] != query[0] || resp[1] != query[1] || !(resp[2] & 0x80)) {
+    /* The question ends after the name's final zero byte, type, and class.
+     * (An OPT record may follow it in the query, but not in the response.) */
+    size_t qend = 12;
+    while (qend < qlen && query[qend] != 0) {
+        qend += 1 + query[qend];
+    }
+    qend += 5;
+    if (qend > qlen || rlen < qend || resp[0] != query[0] || resp[1] != query[1] ||
+        !(resp[2] & 0x80)) {
         return 0;
     }
     /* Same question section: the bytes after the 12-byte header. Servers
      * echo it back unchanged, although they may change the letter case. */
-    for (size_t i = 12; i < qlen; i++) {
+    for (size_t i = 12; i < qend; i++) {
         unsigned char a = query[i];
         unsigned char b = resp[i];
         if (a != b && !((a | 0x20) == (b | 0x20) && (a | 0x20) >= 'a' && (a | 0x20) <= 'z')) {
@@ -59,7 +68,7 @@ static int matches(const uint8_t *query, size_t qlen, const uint8_t *resp, size_
 }
 ```
 
-The response must carry the same ID, have the QR bit set, and repeat the same question. Letter case may differ, because names are case-insensitive, and some resolvers deliberately randomize the case of queries as extra protection against forgery (chapter 7). Anything that does not match is ignored, and the transport keeps waiting until the deadline.
+The response must carry the same ID, have the QR bit set, and repeat the same question. Letter case may differ, because names are case-insensitive, and some resolvers deliberately randomize the case of queries as extra protection against forgery (chapter 9). Anything that does not match is ignored, and the transport keeps waiting until the deadline.
 
 ## Too big for UDP: TCP
 
@@ -76,6 +85,6 @@ TCP is a byte stream with no message boundaries, so over TCP every DNS message i
 
 ## What modern resolvers add
 
-**EDNS(0)** (RFC 6891) lets a client advertise that it can accept UDP responses larger than 512 bytes, typically 1232 bytes today, by adding a special OPT record to the additional section of its query. Most large answers then fit in UDP and TCP becomes rare. `resolve` does not send EDNS, so servers keep their UDP responses within 512 bytes for it; adding the OPT record is a small exercise (chapter 8).
+512 bytes is the limit only for a client that says nothing more. With **EDNS(0)**, a client advertises that it accepts larger UDP responses, and most answers that would have needed TCP fit in one datagram. That is why `dns_exchange` takes `udp_max`: 512, or the size the query advertised. [The next chapter](./06_edns.md) covers it.
 
 DNS can also run over TLS (port 853) and HTTPS, which encrypt the queries; the message format inside is the same.

@@ -45,7 +45,7 @@ void resolver_init(resolver_t *r)
 }
 
 /* Query IDs come from the kernel's random number generator: an attacker who
- * could predict them could forge answers (chapter 7). */
+ * could predict them could forge answers (chapter 9). */
 static uint16_t random_id(void)
 {
     uint16_t id = 0;

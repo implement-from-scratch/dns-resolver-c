@@ -7,7 +7,7 @@ make build
 ./resolve -v example.com          # on a machine with Internet access
 ```
 
-Every test in this repository runs against a fake set of servers on the loopback interface (chapter 8), so the trace below is real output from CI:
+Every test in this repository runs against a fake set of servers on the loopback interface (chapter 10), so the trace below is real output from CI:
 
 ```text
 $ ./resolve -s 127.0.0.1 -p PORT -v www.example.test

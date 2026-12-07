@@ -10,7 +10,7 @@
 static void normalize(const char *name, char *out)
 {
     size_t n = 0;
-    for (; name[n] && n < DNS_MAX_NAME; n++) {
+    for (; n < DNS_MAX_NAME && name[n]; n++) {
         out[n] = (char)tolower((unsigned char)name[n]);
     }
     if (n > 0 && out[n - 1] == '.') {

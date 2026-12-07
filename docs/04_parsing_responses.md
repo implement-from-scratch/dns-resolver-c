@@ -72,6 +72,7 @@ An SOA record's data is two names followed by five 32-bit numbers; the last, the
             if (parse_rr(msg, len, &pos, rr, err, errlen) != 0) {
                 return -1;
             }
+            ...
             if (rr != &scratch) {
                 (*sections[s].kept)++;
             }
