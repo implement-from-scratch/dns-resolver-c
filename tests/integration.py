@@ -287,6 +287,13 @@ check("an invalid name is an error", rc == 1, out + err)
 p = subprocess.run(WRAPPER + [APP, "-t", "BOGUS", "x"], capture_output=True, text=True)
 check("an unknown type is a usage error", p.returncode == 64, p.stderr)
 
+# Two full traces, printed for the record (the guide quotes them).
+for name in ("www.example.test", "www.noglue.test"):
+    _, out, _ = resolve("-v", name)
+    print(f"---- resolve -v {name} ----")
+    print(out, end="")
+print("---- end of samples ----")
+
 if failures:
     print(f"{len(failures)} integration test(s) failed.")
     sys.exit(1)
