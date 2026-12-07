@@ -31,7 +31,7 @@ typedef struct {
     int rcode;                    /* NOERROR or NXDOMAIN when status is 0 */
     dns_rr_t records[MAX_RESULT]; /* CNAMEs followed, then the answers */
     int count;
-    char error[160];
+    char error[384]; /* room for a 255-byte name in any message */
 } result_t;
 
 /* The root servers' IPv4 addresses (from the root hints file). */
