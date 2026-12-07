@@ -19,8 +19,9 @@
 
 #define DNS_MAX_NAME 255 /* bytes in a name on the wire */
 #define DNS_MAX_LABEL 63
-#define DNS_MAX_UDP 512 /* classic UDP payload limit; larger answers use TCP */
-#define DNS_MAX_RRS 32  /* records kept per section */
+#define DNS_MAX_UDP 512    /* classic UDP payload limit; larger answers use TCP */
+#define DNS_EDNS_SIZE 1232 /* the UDP size we advertise with EDNS(0) (DNS Flag Day 2020) */
+#define DNS_MAX_RRS 32     /* records kept per section */
 
 /* Record types. */
 #define DNS_A 1
@@ -30,6 +31,7 @@
 #define DNS_MX 15
 #define DNS_TXT 16
 #define DNS_AAAA 28
+#define DNS_OPT 41 /* EDNS(0) pseudo-record, additional section only */
 
 #define DNS_CLASS_IN 1
 
@@ -47,6 +49,7 @@
 #define DNS_NXDOMAIN 3
 #define DNS_NOTIMP 4
 #define DNS_REFUSED 5
+#define DNS_BADVERS 16 /* EDNS version not supported (needs the extended rcode) */
 
 typedef struct {
     char name[DNS_MAX_NAME + 1]; /* dotted, without the final dot; "" is the root */
@@ -80,20 +83,26 @@ typedef struct {
     char qname[DNS_MAX_NAME + 1];
     uint16_t qtype;
     uint16_t qclass;
+    int rcode;                     /* full response code: header bits, plus EDNS's upper 8 */
+    bool edns;                     /* the message carried an OPT record */
+    uint16_t udp_size;             /* the sender's UDP payload size, from OPT */
+    uint8_t edns_version;          /* from OPT */
     int ancount, nscount, arcount; /* records kept (at most DNS_MAX_RRS each) */
     dns_rr_t an[DNS_MAX_RRS];
     dns_rr_t ns[DNS_MAX_RRS];
     dns_rr_t ar[DNS_MAX_RRS];
 } dns_msg_t;
 
-/* Builds a query for name/type into buf. Returns its length, or 0 if the
- * name is invalid or buf is too small. */
+/* Builds a query for name/type into buf. With edns_size > 0 it carries an
+ * OPT record advertising that UDP payload size. Returns its length, or 0
+ * if the name is invalid or buf is too small. */
 size_t dns_build_query(uint8_t *buf,
                        size_t cap,
                        uint16_t id,
                        const char *name,
                        uint16_t type,
-                       bool recursion_desired);
+                       bool recursion_desired,
+                       uint16_t edns_size);
 
 /* Parses a whole message. Returns 0, or -1 with the reason in err. */
 int dns_parse(const uint8_t *msg, size_t len, dns_msg_t *out, char *err, size_t errlen);

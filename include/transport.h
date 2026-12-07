@@ -18,11 +18,13 @@ typedef struct {
 } transport_t;
 
 /* Returns the response length, or -1 if the server did not answer with a
- * response to this query. */
+ * response to this query. udp_max is the largest UDP response accepted:
+ * 512, or the size advertised in the query's OPT record. */
 int dns_exchange(transport_t *t,
                  const char *server,
                  const uint8_t *query,
                  size_t qlen,
+                 size_t udp_max,
                  uint8_t *resp,
                  size_t cap);
 

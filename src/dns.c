@@ -150,7 +150,8 @@ size_t dns_build_query(uint8_t *buf,
                        uint16_t id,
                        const char *name,
                        uint16_t type,
-                       bool recursion_desired)
+                       bool recursion_desired,
+                       uint16_t edns_size)
 {
     if (cap < 12) {
         return 0;
@@ -165,7 +166,29 @@ size_t dns_build_query(uint8_t *buf,
     }
     put16(buf + 12 + n, type);
     put16(buf + 12 + n + 2, DNS_CLASS_IN);
-    return 12 + n + 4;
+    size_t len = 12 + n + 4;
+    if (edns_size == 0) {
+        return len;
+    }
+    /*
+     * EDNS(0), RFC 6891: an OPT pseudo-record in the additional section.
+     * Its fields are reused: the name is the root, the class is our UDP
+     * payload size, and the TTL holds the extended rcode (8 bits), the
+     * EDNS version (8 bits), and flags (16 bits, DO for DNSSEC).
+     *
+     *   00 | 00 29 | size | 00 | 00 | 00 00 | 00 00
+     *  root  OPT          ext   ver  flags   rdlen
+     */
+    if (len + 11 > cap) {
+        return 0;
+    }
+    uint8_t *opt = buf + len;
+    opt[0] = 0;
+    put16(opt + 1, DNS_OPT);
+    put16(opt + 3, edns_size);
+    memset(opt + 5, 0, 6); /* extended rcode, version 0, flags, no options */
+    put16(buf + 10, 1);    /* arcount */
+    return len + 11;
 }
 
 /* ---- parsing -------------------------------------------------------------- */
@@ -261,6 +284,7 @@ int dns_parse(const uint8_t *msg, size_t len, dns_msg_t *out, char *err, size_t 
     }
     out->id = get16(msg);
     out->flags = get16(msg + 2);
+    out->rcode = out->flags & 0xf;
     unsigned qd = get16(msg + 4);
     unsigned an = get16(msg + 6);
     unsigned ns = get16(msg + 8);
@@ -291,6 +315,23 @@ int dns_parse(const uint8_t *msg, size_t len, dns_msg_t *out, char *err, size_t 
             if (parse_rr(msg, len, &pos, rr, err, errlen) != 0) {
                 return -1;
             }
+            if (rr->type == DNS_OPT && s != 2) {
+                FAIL("OPT record outside the additional section");
+            }
+            if (rr->type == DNS_OPT) {
+                if (out->edns) {
+                    FAIL("two OPT records");
+                }
+                if (rr->name[0] != '\0') {
+                    FAIL("OPT record with a name other than the root");
+                }
+                /* The class and TTL fields of OPT hold EDNS data. The upper
+                 * 8 bits of the rcode extend the header's 4. */
+                out->edns = true;
+                out->udp_size = rr->cls;
+                out->edns_version = (uint8_t)(rr->ttl >> 16);
+                out->rcode = (int)(rr->ttl >> 24) << 4 | (out->flags & 0xf);
+            }
             if (rr != &scratch) {
                 (*sections[s].kept)++;
             }
@@ -312,6 +353,7 @@ static const struct {
     {DNS_MX, "MX"},
     {DNS_TXT, "TXT"},
     {DNS_AAAA, "AAAA"},
+    {DNS_OPT, "OPT"},
 };
 
 const char *dns_type_name(uint16_t type)
@@ -338,6 +380,9 @@ const char *dns_rcode_name(int rcode)
 {
     static const char *const NAMES[] = {
         "NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED"};
+    if (rcode == DNS_BADVERS) {
+        return "BADVERS";
+    }
     return rcode >= 0 && rcode < 6 ? NAMES[rcode] : "RCODE?";
 }
 

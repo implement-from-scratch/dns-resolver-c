@@ -1,6 +1,7 @@
 #ifndef RESOLVER_H
 #define RESOLVER_H
 
+#include "cache.h"
 #include "dns.h"
 #include "transport.h"
 
@@ -22,9 +23,14 @@ typedef struct {
     const char *roots[MAX_ROOTS]; /* IPv4 addresses to start from */
     int nroots;
     transport_t net;
-    bool recursive; /* ask roots[0] with RD set, instead of iterating */
-    FILE *trace;    /* if set, one line per query sent */
-    int queries;    /* statistics */
+    bool recursive;              /* ask roots[0] with RD set, instead of iterating */
+    FILE *trace;                 /* if set, one line per query sent */
+    int queries;                 /* statistics */
+    uint16_t edns_size;          /* UDP size to advertise with EDNS(0); 0 = no EDNS */
+    char no_edns[MAX_ROOTS][16]; /* servers that rejected EDNS this run */
+    int no_edns_count;
+    cache_t *cache;    /* NULL: no cache */
+    long (*now)(void); /* the cache's clock, in seconds */
 } resolver_t;
 
 typedef struct {
